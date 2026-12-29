@@ -3,7 +3,6 @@ HA ML Predictor v3 (single file; same entrypoint as before).
 
 Since the previous patch:
   Predictions
-    * Household target "everyone home" (+ expected number of people home).  ("anyone home" is not useful.)
     * Arrival/departure time as a distribution (p10/p50/p90 minutes until the next change).
     * Extra features: solar elevation (computed, no dependency), time since last on/off,
       optional mode entities (vacation/guests...), optional per-person companion-app/travel-time sensors.
@@ -13,8 +12,8 @@ Since the previous patch:
   Evaluation
     * Brier score / log loss per horizon, vs. persistence and vs. a weekday+time-of-day histogram baseline.
   Outputs
-    * binary_sensor "likely home/active" per entity, anomaly binary_sensor, MQTT availability/LWT,
-      diagnostics sensor, heartbeat file.
+    * One sensor per entity: likelihoods ("likely_home_30m"), anomaly, next-change window, zones... are
+      attributes of it. Correlations/analytics live in a diagnostic sensor. MQTT availability/LWT, heartbeat file.
 """
 import os
 import math
@@ -101,12 +100,9 @@ MAX_ATTR_BYTES = 14000  # HA drops state attributes above 16 KB
 # New in v3
 MAX_DRIVER_CANDIDATES = int(os.getenv("MAX_DRIVER_CANDIDATES", "5"))
 DRIVER_SELECTION = _env_bool("DRIVER_SELECTION", "1")
-HOUSEHOLD_ENABLED = _env_bool("HOUSEHOLD_ENABLED", "1")
-HOUSEHOLD_PERSONS = _env_list("HOUSEHOLD_PERSONS")  # empty = all person.* entities
 ZONE_PREDICTION = _env_bool("ZONE_PREDICTION", "1")
 ARRIVAL_PREDICTION = _env_bool("ARRIVAL_PREDICTION", "1")
 BASELINE_WEEKS = int(os.getenv("BASELINE_WEEKS", "4"))
-PUBLISH_BINARY_HORIZONS = [int(h) for h in _env_list("PUBLISH_BINARY_HORIZONS", str(PREDICT_HORIZON_MINS))]
 ANOMALY_THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "0.85"))
 ANOMALY_MIN_MINS = float(os.getenv("ANOMALY_MIN_MINS", "30"))
 MODE_ENTITY_IDS = _env_list("MODE_ENTITY_IDS")  # e.g. input_boolean.vacation,input_boolean.guests
@@ -158,7 +154,6 @@ LOCAL_TZ = datetime.now().astimezone().tzinfo  # fallback only; replaced by init
 ACTIVE_STATES = {"on", "home", "open", "unlocked", "playing", "heating", "cooling", "true"}
 INACTIVE_STATES = {"off", "not_home", "closed", "locked", "idle", "paused", "standby", "false"}
 
-HOUSEHOLD_EID = "household.everyone_home"
 SCHEDULE_COLS = [
     "hour_sin", "hour_cos", "hour_sin2", "hour_cos2", "hour_sin3", "hour_cos3",
     "dow_sin", "dow_cos", "is_weekend", "is_workday", "is_tomorrow_workday",
@@ -183,8 +178,8 @@ def note_error(msg):
 
 # --- Entity-kind helpers ---
 def is_presence(eid):
-    """person.* and the synthetic household entity use home/not_home semantics."""
-    return eid.startswith("person.") or eid == HOUSEHOLD_EID
+    """person.* entities use home/not_home semantics."""
+    return eid.startswith("person.")
 
 
 def has_gps(eid):
@@ -455,7 +450,18 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_hor_log_eid ON horizon_log(entity_id, target_ts)")
     conn.commit()
     normalize_existing_timestamps(conn)
+    purge_legacy_household(conn)
     return conn
+
+
+def purge_legacy_household(conn):
+    """The synthetic 'everyone home' entity was removed; delete its leftover rows once."""
+    if conn.execute("SELECT 1 FROM meta WHERE key = 'household_purged'").fetchone():
+        return
+    for table in ("state_history", "prediction_log", "horizon_log", "sync_state"):
+        conn.execute(f"DELETE FROM {table} WHERE entity_id = 'household.everyone_home'")
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('household_purged', '1')")
+    conn.commit()
 
 
 def normalize_existing_timestamps(conn):
@@ -899,68 +905,81 @@ def sync_entity_group(conn, entities, is_context=False, all_updates=False):
         log.info(f"Archived {total_new} new state entries ({len(entities)} entities)")
 
 
-# --- Household (derived) target ---
-def household_member_ids(person_items):
-    ids = [p["entity_id"] for p in person_items]
-    if HOUSEHOLD_PERSONS:
-        ids = [i for i in ids if i in HOUSEHOLD_PERSONS]
-    return ids
-
-
-def sync_household_history(conn, member_ids):
+# --- Person history rebuilt from its device trackers ---
+def backfill_person_from_trackers(conn, person_item):
     """
-    Derives the 'everyone home' history from the members' histories and stores only its changes.
-    Returns a synthetic entity item (state, last_changed) or None when there are < 2 members/no data.
+    A person entity that is new (or was re-created / re-linked) has no history before that moment, even
+    though its device_tracker(s) do. Rebuilds the person's missing past as home/not_home ("home" when ANY
+    linked tracker is home) and stores it before the person's earliest own row. Returns rows inserted.
     """
-    if len(member_ids) < 2:
-        return None
+    eid = person_item["entity_id"]
+    trackers = (person_item.get("attributes", {}) or {}).get("device_trackers") or []
+    if not trackers:
+        return 0
 
-    series = []
-    for eid in member_ids:
-        df = pd.read_sql_query(
-            """SELECT timestamp, state FROM (
-                   SELECT timestamp, state, LAG(state) OVER (ORDER BY timestamp) AS prev
-                   FROM state_history WHERE entity_id = ?)
-               WHERE prev IS NULL OR (prev = 'home') != (state = 'home')
-               ORDER BY timestamp""",
-            conn, params=(eid,),
-        )
-        if df.empty:
-            return None
-        df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
-        s = (df["state"] == "home").astype(int)
-        s.index = df["timestamp"]
-        series.append(s[~s.index.duplicated(keep="last")])
+    now_dt = datetime.now(timezone.utc)
+    marker = conn.execute(
+        "SELECT synced_until FROM sync_state WHERE entity_id = ? AND table_name = 'tracker_backfill'", (eid,)
+    ).fetchone()
+    if marker and (now_dt - parse_ts(marker[0])).total_seconds() < 6 * 3600:
+        return 0  # at most one attempt per 6 hours
 
-    start = max(s.index.min() for s in series)
-    idx = sorted(set().union(*[set(s.index) for s in series]))
-    idx = pd.DatetimeIndex([t for t in idx if t >= start])
-    if len(idx) == 0:
-        return None
-    grid = pd.DataFrame(index=idx)
-    for eid, s in zip(member_ids, series):
-        grid[eid] = s.reindex(s.index.union(idx)).ffill().reindex(idx)
-    all_home = (grid.min(axis=1) == 1).astype(int)
-    changes = all_home[all_home != all_home.shift()]
+    first = conn.execute("SELECT MIN(timestamp) FROM state_history WHERE entity_id = ?", (eid,)).fetchone()[0]
+    first_dt = parse_ts(first) if first else now_dt
+    target_days = min(INITIAL_HISTORY_DAYS, 10)
+    if (now_dt - first_dt) >= timedelta(days=target_days - 1):
+        return 0  # the person already has enough history of its own
 
-    conn.executemany(
-        "INSERT OR IGNORE INTO state_history (entity_id, timestamp, state, attributes) VALUES (?, ?, ?, ?)",
-        [(HOUSEHOLD_EID, fmt_ts(ts.to_pydatetime()), "home" if v == 1 else "not_home", "{}") for ts, v in changes.items()],
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_state (entity_id, table_name, synced_until) VALUES (?, 'tracker_backfill', ?)",
+        (eid, fmt_ts(now_dt)),
     )
     conn.commit()
 
-    row = conn.execute(
-        "SELECT timestamp, state FROM state_history WHERE entity_id = ? ORDER BY timestamp DESC LIMIT 1",
-        (HOUSEHOLD_EID,),
-    ).fetchone()
-    if not row:
-        return None
-    return {
-        "entity_id": HOUSEHOLD_EID,
-        "state": row[1],
-        "last_changed": row[0],
-        "attributes": {"friendly_name": "Everyone Home"},
-    }
+    start_dt = now_dt - timedelta(days=INITIAL_HISTORY_DAYS)
+    url = f"{HA_URL}/api/history/period/{quote(fmt_ts(start_dt), safe='')}"
+    params = {"filter_entity_id": ",".join(trackers), "end_time": fmt_ts(first_dt),
+              "minimal_response": "1", "no_attributes": "1"}
+    try:
+        resp = requests.get(url, headers=HEADERS, params=params, timeout=60)
+        if resp.status_code != 200:
+            log.warning(f"Tracker backfill for {eid}: HTTP {resp.status_code}")
+            return 0
+        series = []
+        for hist in resp.json():
+            if not hist:
+                continue
+            evs = {}
+            for e in hist:
+                ts = norm_ts(e.get("last_changed") or e.get("last_updated"))
+                st = e.get("state")
+                if ts is None or st in ("unavailable", "unknown", None):
+                    continue
+                evs[parse_ts(ts)] = 1 if st == "home" else 0
+            if evs:
+                series.append(pd.Series(evs).sort_index())
+        if not series:
+            log.info(f"Tracker backfill for {eid}: no older history found for {trackers}")
+            return 0
+
+        idx = sorted(set().union(*[set(x.index) for x in series]))
+        grid = pd.DataFrame({i: x.reindex(x.index.union(idx)).ffill().reindex(idx) for i, x in enumerate(series)})
+        any_home = (grid.fillna(0).max(axis=1)).astype(int)
+        changes = any_home[any_home != any_home.shift()]
+        changes = changes[[t < first_dt for t in changes.index]]
+        cur = conn.executemany(
+            "INSERT OR IGNORE INTO state_history (entity_id, timestamp, state, attributes) VALUES (?, ?, ?, ?)",
+            [(eid, fmt_ts(t), "home" if v == 1 else "not_home", "{}") for t, v in changes.items()],
+        )
+        conn.commit()
+        n = cur.rowcount if cur.rowcount is not None else len(changes)
+        log.info(f"Backfilled {n} state changes for {eid} from {trackers} "
+                 f"(history now starts {changes.index.min() if len(changes) else first_dt}).")
+        return n
+    except Exception as e:
+        log.warning(f"Tracker backfill for {eid} failed: {e}")
+        note_error(f"tracker backfill {eid}: {e}")
+        return 0
 
 
 # --- Workday / holiday series ---
@@ -1007,6 +1026,17 @@ def is_date_workday(target_date, holiday_dates, live_workday_item=None, is_today
 
 
 # --- Nightly Time-Deconfounded Cross-Sensor Correlation Engine ---
+def format_connection(driver_name, target_name, r, lag_mins):
+    """
+    'A ──▶ B  +0.45  10m'  A changes first, B follows after the lag
+    'A ◀──▶ B  -0.31'      same time
+    r > 0: same direction (A on <-> B on), r < 0: opposite.
+    """
+    if lag_mins == 0:
+        return f"{driver_name} ◀──▶ {target_name}  {r:+.2f}"
+    return f"{driver_name} ──▶ {target_name}  {r:+.2f}  {lag_mins}m"
+
+
 def run_correlation_analysis(conn, all_entity_map):
     log.info("Running time-deconfounded cross-sensor correlation analysis...")
     CORR_DIAG.clear()
@@ -1074,7 +1104,7 @@ def run_correlation_analysis(conn, all_entity_map):
         candidates = []
 
         for driver in residuals.columns:
-            if driver == target or driver == HOUSEHOLD_EID:  # household is a function of persons
+            if driver == target:
                 continue
 
             best_lag, best_corr = 0, 0.0
@@ -1092,36 +1122,25 @@ def run_correlation_analysis(conn, all_entity_map):
                 strongest[target] = (driver, round(best_corr, 3))
 
             if abs(best_corr) >= CORRELATION_MIN_STRENGTH:
-                d_name, t_name = friendly(driver), friendly(target)
-                d_is_person, t_is_person = is_presence(driver), is_presence(target)
-
-                if best_corr > 0:
-                    d_action = "arrives home" if d_is_person else "activates"
-                    t_action = "arrives home" if t_is_person else "activates"
-                else:
-                    d_action = "leaves home" if d_is_person else "turns off"
-                    t_action = "arrives home" if t_is_person else "activates"
-
-                timing = "at the same time" if best_lag == 0 else f"~{best_lag}m before {t_name} {t_action}"
+                line = format_connection(friendly(driver), friendly(target), best_corr, best_lag)
                 candidates.append({
                     "driver_eid": driver,
                     "lag_mins": best_lag,
                     "corr": round(best_corr, 3),
-                    "summary": f"{d_name} {d_action} {timing} (r={best_corr:+.2f})",
+                    "summary": line,
                 })
-                all_findings.append((
-                    abs(best_corr),
-                    f"When {d_name} {d_action}, {t_name} {t_action} {timing if best_lag > 0 else 'simultaneously'} (r={best_corr:+.2f})",
-                ))
+                # same-time links are symmetric: list A <-> B only once
+                key = frozenset((driver, target)) if best_lag == 0 else (driver, target)
+                all_findings.append((abs(best_corr), line, key))
 
         candidates.sort(key=lambda x: abs(x["corr"]), reverse=True)
         driver_map[target] = candidates[:MAX_DRIVER_CANDIDATES]
 
     all_findings.sort(key=lambda x: x[0], reverse=True)
     seen, top_insights = set(), []
-    for _, text in all_findings:
-        if text not in seen:
-            seen.add(text)
+    for _, text, key in all_findings:
+        if key not in seen:
+            seen.add(key)
             top_insights.append(text)
         if len(top_insights) >= 15:
             break
@@ -1369,7 +1388,7 @@ def estimate_next_transitions(schedule_model, now_dt, current_state_bin, holiday
     return next_on, next_off, timeline_24h
 
 
-def compute_anomaly(schedule_model, now_dt, curr_bin, mins_in_state, holiday_dates, workday_item, presence, is_household):
+def compute_anomaly(schedule_model, now_dt, curr_bin, mins_in_state, holiday_dates, workday_item, presence):
     """
     Compares the live state with what the pure schedule model expects across a +-30 min window.
     A state is only anomalous if the schedule disagrees for the *whole* window (so normal
@@ -1383,13 +1402,9 @@ def compute_anomaly(schedule_model, now_dt, curr_bin, mins_in_state, holiday_dat
     if curr_bin == 0:
         score = float(np.min(p))
         kind = "expected_home_but_away" if presence else "expected_active_but_inactive"
-        if is_household:
-            kind = "expected_everyone_home_but_not"
     else:
         score = float(1.0 - np.max(p))
         kind = "unexpectedly_home" if presence else "unexpected_activity"
-        if is_household:
-            kind = "everyone_home_unexpectedly"
     return {
         "anomaly": bool(score >= ANOMALY_THRESHOLD and mins_in_state >= ANOMALY_MIN_MINS),
         "anomaly_score": round(score, 3),
@@ -1646,7 +1661,6 @@ def train_and_predict(conn, entity_item, drivers, all_entity_map, holiday_dates,
     eid = entity_item["entity_id"]
     presence = is_presence(eid)
     gps = has_gps(eid)
-    is_household = eid == HOUSEHOLD_EID
     positive_state = "home" if presence else "on"
     negative_state = "not_home" if presence else "off"
     now_dt = datetime.now(timezone.utc)
@@ -1781,16 +1795,13 @@ def train_and_predict(conn, entity_item, drivers, all_entity_map, holiday_dates,
         next_on, next_off, timeline_24h = estimate_next_transitions(
             cache["schedule_model"], now_dt, curr_bin, holiday_dates, workday_item)
         anomaly = compute_anomaly(
-            cache["schedule_model"], now_dt, curr_bin, mins_in_state, holiday_dates, workday_item,
-            presence, is_household)
+            cache["schedule_model"], now_dt, curr_bin, mins_in_state, holiday_dates, workday_item, presence)
 
     # --- Arrival / departure time distribution ---
     next_change = {}
     if cache["quantile_models"]:
         vals = sorted(float(np.clip(m_.predict(X_now)[0], 0.0, 1440.0)) for m_ in cache["quantile_models"])
-        if is_household:
-            kind = "someone_leaves" if curr_bin == 1 else "everyone_home"
-        elif presence:
+        if presence:
             kind = "departure" if curr_bin == 1 else "arrival"
         else:
             kind = "turns_off" if curr_bin == 1 else "turns_on"
@@ -1846,8 +1857,12 @@ def train_and_predict(conn, entity_item, drivers, all_entity_map, holiday_dates,
         "last_updated": local_now.isoformat(),
         **common_meta, **next_change, **zone_meta, **(anomaly or {}),
     }
+    likely_key = "likely_home" if presence else "likely_active"
     for h_mins, h_prob in horizon_probs.items():
         meta[f"prob_{h_mins}m"] = h_prob
+        # True / False when confident enough (effective threshold), None when uncertain
+        meta[f"{likely_key}_{h_mins}m"] = (
+            True if h_prob >= effective_threshold else (False if (1.0 - h_prob) >= effective_threshold else None))
     if gps:
         meta["distance_from_home_km"] = safe_round(now_df["distance_from_home_km"].iloc[0], 2)
         meta["home_approach_speed_kmh"] = safe_round(now_df["home_approach_speed_kmh"].iloc[0], 1)
@@ -1900,75 +1915,38 @@ def publish_entity(client, component, unique_id, name, state, attributes=None, e
 
 
 def publish_ha_discovery(client, entity_item, state, attributes):
-    """Publishes the predicted-state sensor, 'likely home/active' binary sensors and the anomaly sensor."""
+    """One sensor per entity; likelihoods, anomaly, next change, zones... are all attributes of it."""
     eid = entity_item["entity_id"]
     slug = eid.split(".", 1)[1]
     friendly = entity_item.get("attributes", {}).get("friendly_name", slug.replace("_", " ").title())
-    is_household = eid == HOUSEHOLD_EID
-
-    icon = "mdi:home-account" if is_household else ("mdi:account-clock" if has_gps(eid) else "mdi:motion-sensor")
     publish_entity(
         client, "sensor", f"{slug}_predicted", f"{friendly} Predicted", state, attributes,
-        extra={"icon": icon},
+        extra={"icon": "mdi:account-clock" if is_presence(eid) else "mdi:motion-sensor"},
         drop_order=("timeline_legend", "scores", "correlated_triggers", "drivers_used", "timeline_24h"),
     )
 
-    eff = attributes.get("effective_threshold", CERTAINTY_THRESHOLD)
-    for h in PUBLISH_BINARY_HORIZONS:
-        p = attributes.get(f"prob_{h}m")
-        if p is None:
-            payload = "None"
-        elif p >= eff:
-            payload = "ON"
-        elif (1.0 - p) >= eff:
-            payload = "OFF"
-        else:
-            payload = "None"  # uncertain -> unknown
-        if is_household:
-            label, key = "Everyone Home", "likely_all_home"
-        elif is_presence(eid):
-            label, key = "Likely Home", "likely_home"
-        else:
-            label, key = "Likely Active", "likely_active"
-        extra = {"payload_on": "ON", "payload_off": "OFF"}
-        if is_presence(eid):
-            extra["device_class"] = "presence"
-        publish_entity(
-            client, "binary_sensor", f"{slug}_{key}_{h}m", f"{friendly} {label} in {h}m", payload,
-            {"probability": p, "threshold": eff, "horizon_mins": h}, extra=extra,
-        )
 
-    if "anomaly" in attributes:
-        keys = ("anomaly_score", "anomaly_kind", "schedule_expectation", "mins_in_current_state")
-        publish_entity(
-            client, "binary_sensor", f"{slug}_ml_anomaly", f"{friendly} Unusual Behaviour",
-            "ON" if attributes["anomaly"] else "OFF",
-            {k: attributes.get(k) for k in keys},
-            extra={"payload_on": "ON", "payload_off": "OFF", "device_class": "problem"},
-        )
+def remove_legacy_entities(client, items):
+    """
+    Earlier versions published extra binary sensors (likely home / anomaly) and household sensors.
+    Clearing their retained MQTT discovery/state topics makes Home Assistant drop them.
+    """
+    horizons = sorted(set([PREDICT_HORIZON_MINS, 15, 30, 60, 180] + EXTRA_HORIZONS_MINS))
+    legacy = [("sensor", "everyone_home_predicted"), ("sensor", "household_people_home_predicted")]
+    for it in items:
+        slug = it["entity_id"].split(".", 1)[1]
+        legacy.append(("binary_sensor", f"{slug}_ml_anomaly"))
+        for key in ("likely_home", "likely_active", "likely_all_home"):
+            legacy.extend(("binary_sensor", f"{slug}_{key}_{h}m") for h in horizons)
+    for component, uid in legacy:
+        base = f"{MQTT_PREFIX}/{component}/{uid}"
+        for suffix in ("config", "state", "attributes"):
+            client.publish(f"{base}/{suffix}", "", retain=True)
+    log.info(f"Cleared {len(legacy)} legacy MQTT entities (extra binary/household sensors).")
 
 
-def publish_household_counts(client, results, member_ids):
-    """Expected number of people home per horizon = sum of the members' probabilities."""
-    horizons = sorted(set([PREDICT_HORIZON_MINS] + EXTRA_HORIZONS_MINS))
-    attrs, included = {}, 0
-    members = [r for e, r in results.items() if e in member_ids and r[2].get(f"prob_{PREDICT_HORIZON_MINS}m") is not None]
-    included = len(members)
-    if included == 0:
-        return
-    for h in horizons:
-        vals = [r[2].get(f"prob_{h}m") for r in members if r[2].get(f"prob_{h}m") is not None]
-        attrs[f"expected_people_home_{h}m"] = round(float(sum(vals)), 2)
-    attrs["members_total"] = len(member_ids)
-    attrs["members_with_predictions"] = included
-    publish_entity(
-        client, "sensor", "household_people_home_predicted", "Household People Home Predicted",
-        attrs[f"expected_people_home_{PREDICT_HORIZON_MINS}m"], attrs,
-        extra={"icon": "mdi:account-group", "state_class": "measurement"},
-    )
-
-
-def publish_insights_sensor(client, insights, context_entities, acc_stats, holiday_dates):
+def publish_insights_sensor(client, connections, context_entities, acc_stats, holiday_dates):
+    """Diagnostic sensor: correlations ('connections') + accuracy analytics. State = number of connections."""
     accs = [v["accuracy_7d"] for v in acc_stats.values() if v.get("accuracy_7d") is not None]
     bases = [v["baseline_accuracy_7d"] for v in acc_stats.values() if v.get("baseline_accuracy_7d") is not None]
     main_key = f"{PREDICT_HORIZON_MINS}m"
@@ -1987,7 +1965,9 @@ def publish_insights_sensor(client, insights, context_entities, acc_stats, holid
 
     today_date = datetime.now(timezone.utc).astimezone(LOCAL_TZ).date()
     attrs = {
-        "insights": insights,
+        "connections": connections,
+        "connections_legend": "A ──▶ B: A changes first, B follows after the lag | A ◀──▶ B: same time | "
+                              "+ same direction, - opposite",
         "overall_accuracy_7d": round(float(np.mean(accs)), 3) if accs else None,
         "overall_baseline_accuracy_7d": round(float(np.mean(bases)), 3) if bases else None,
         f"overall_bss_vs_persistence_{main_key}": round(float(np.mean(bss_p)), 3) if bss_p else None,
@@ -2001,9 +1981,9 @@ def publish_insights_sensor(client, insights, context_entities, acc_stats, holid
         "correlation_debug": dict(CORR_DIAG),
     }
     publish_entity(
-        client, "sensor", "ha_ml_behavioral_insights", "HA ML Behavioral Insights", len(insights), attrs,
-        extra={"icon": "mdi:brain"},
-        drop_order=("correlation_debug", "entity_scores_7d", "upcoming_holidays", "insights"),
+        client, "sensor", "ha_ml_behavioral_insights", "HA ML Behavioral Insights", len(connections), attrs,
+        extra={"icon": "mdi:graph-outline", "entity_category": "diagnostic"},
+        drop_order=("correlation_debug", "entity_scores_7d", "upcoming_holidays", "connections_legend", "connections"),
     )
 
 
@@ -2066,6 +2046,7 @@ def main():
     log.info("HA ML Predictor started.")
 
     last_corr_run = last_holiday_fetch = last_corr_sig = extra_corr_at = None
+    legacy_cleared = False
     driver_map, top_insights, holiday_dates = {}, [], {}
 
     try:
@@ -2084,17 +2065,13 @@ def main():
                 sync_entity_group(conn, others + ([workday_item] if workday_item else []), is_context=False)
                 sync_entity_group(conn, context_entities, is_context=True)
 
-                member_ids = household_member_ids(persons)
-                household_item = None
-                if HOUSEHOLD_ENABLED:
-                    try:
-                        household_item = sync_household_history(conn, member_ids)
-                    except Exception as e:
-                        log.warning(f"Household history failed: {e}")
-                        note_error(f"household: {e}")
-                if household_item:
-                    all_entity_map[HOUSEHOLD_EID] = household_item
-                predict_items = targets + ([household_item] if household_item else [])
+                for p_item in persons:
+                    backfill_person_from_trackers(conn, p_item)
+
+                predict_items = targets
+                if not legacy_cleared:
+                    remove_legacy_entities(mqtt_client, predict_items)
+                    legacy_cleared = True
 
                 acc_stats = evaluate_past_predictions(conn)
                 now_utc = datetime.now(timezone.utc)
@@ -2152,14 +2129,10 @@ def main():
                         log.error(f"Prediction failed for {eid}: {e}", exc_info=True)
                         note_error(f"{eid}: {e}")
 
-                if household_item:
-                    publish_household_counts(mqtt_client, results, set(member_ids))
-
                 RUNTIME["loops"] += 1
                 RUNTIME["loop_secs"] = round(time.time() - loop_started, 1)
                 publish_diagnostics(mqtt_client, conn, {
                     "targets": len(predict_items), "context_entities": len(context_entities),
-                    "household_members": len(member_ids) if household_item else 0,
                     "holiday_dates_loaded": len(holiday_dates),
                 })
 
