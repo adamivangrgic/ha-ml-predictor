@@ -105,6 +105,12 @@ ARRIVAL_PREDICTION = _env_bool("ARRIVAL_PREDICTION", "1")
 BASELINE_WEEKS = int(os.getenv("BASELINE_WEEKS", "4"))
 ANOMALY_THRESHOLD = float(os.getenv("ANOMALY_THRESHOLD", "0.85"))
 ANOMALY_MIN_MINS = float(os.getenv("ANOMALY_MIN_MINS", "30"))
+# Correlation engine controls
+CORRELATION_EXCLUDE_PATTERNS = _env_list("CORRELATION_EXCLUDE_PATTERNS")  # kept as targets/features, never correlated
+CORRELATION_ALPHA = float(os.getenv("CORRELATION_ALPHA", "0.05"))  # significance after Bonferroni correction
+CORRELATION_CONTROL_OCCUPANCY = _env_bool("CORRELATION_CONTROL_OCCUPANCY", "1")
+# "a|b,c|d": pairs that must never be linked (fnmatch patterns allowed, order does not matter)
+CORRELATION_IGNORE_PAIRS = [tuple(x.split("|", 1)) for x in _env_list("CORRELATION_IGNORE_PAIRS") if "|" in x]
 MODE_ENTITY_IDS = _env_list("MODE_ENTITY_IDS")  # e.g. input_boolean.vacation,input_boolean.guests
 HEARTBEAT_FILE = os.getenv("HEARTBEAT_FILE", "/tmp/ha_ml_predictor.heartbeat")
 QUANTILES = (0.1, 0.5, 0.9)
@@ -499,7 +505,27 @@ def prune_history_table(conn, table, cutoff_iso):
     return deleted
 
 
+def purge_unmonitored(conn):
+    """Deletes stored history of entities that are no longer targets/context (removed from the whitelist or blacklisted)."""
+    removed = []
+    for table, keep in (("state_history", lambda e: is_target_eid(e) or e == WORKDAY_ENTITY_ID),
+                        ("context_history", is_context_eid)):
+        for (eid,) in conn.execute(f"SELECT DISTINCT entity_id FROM {table}").fetchall():
+            if not keep(eid):
+                conn.execute(f"DELETE FROM {table} WHERE entity_id = ?", (eid,))
+                conn.execute("DELETE FROM sync_state WHERE entity_id = ? AND table_name = ?", (eid, table))
+                removed.append(eid)
+    for (eid,) in conn.execute("SELECT DISTINCT entity_id FROM horizon_log").fetchall():
+        if not is_target_eid(eid):
+            conn.execute("DELETE FROM horizon_log WHERE entity_id = ?", (eid,))
+            conn.execute("DELETE FROM prediction_log WHERE entity_id = ?", (eid,))
+    conn.commit()
+    if removed:
+        log.info(f"Removed stored history of entities no longer monitored: {sorted(set(removed))}")
+
+
 def prune_old_records(conn):
+    purge_unmonitored(conn)
     now = datetime.now(timezone.utc)
     d1 = prune_history_table(conn, "state_history", fmt_ts(now - timedelta(days=TRAIN_WINDOW_DAYS)))
     d2 = prune_history_table(conn, "context_history", fmt_ts(now - timedelta(days=CONTEXT_RETENTION_DAYS)))
@@ -788,6 +814,39 @@ def is_excluded(eid):
     return any(fnmatch.fnmatch(eid, pat) for pat in EXCLUDE_PATTERNS)
 
 
+def is_target_eid(eid):
+    """Predicted entities: all persons + whitelisted binary sensors. EXCLUDE_PATTERNS always wins."""
+    if is_excluded(eid):
+        return False
+    return eid.startswith("person.") or (
+        eid.startswith("binary_sensor.") and any(fnmatch.fnmatch(eid, pat) for pat in BINARY_SENSOR_PATTERNS))
+
+
+def is_context_eid(eid):
+    """Context entities: whitelisted via CONTEXT_ENTITY_PATTERNS (minus exclusions) or explicit feature entities."""
+    if eid in EXPLICIT_FEATURE_IDS:
+        return True
+    if is_excluded(eid) or eid.startswith("calendar."):
+        return False
+    return any(fnmatch.fnmatch(eid, pat) for pat in CONTEXT_ENTITY_PATTERNS)
+
+
+def corr_eligible(eid):
+    """Entities allowed to take part in the correlation engine."""
+    if eid == WORKDAY_ENTITY_ID or eid in EXPLICIT_FEATURE_IDS:
+        return False
+    if any(fnmatch.fnmatch(eid, pat) for pat in CORRELATION_EXCLUDE_PATTERNS):
+        return False
+    return is_target_eid(eid) or is_context_eid(eid)
+
+
+def pair_ignored(a, b):
+    return any(
+        (fnmatch.fnmatch(a, x) and fnmatch.fnmatch(b, y)) or (fnmatch.fnmatch(a, y) and fnmatch.fnmatch(b, x))
+        for x, y in CORRELATION_IGNORE_PAIRS
+    )
+
+
 def get_entities():
     resp = requests.get(f"{HA_URL}/api/states", headers=HEADERS, timeout=15)
     resp.raise_for_status()
@@ -795,31 +854,33 @@ def get_entities():
 
     targets, target_ids, context_entities = [], set(), []
     workday_item = None
+    dropped = []
 
     for item in all_states:
         eid = item["entity_id"]
         if WORKDAY_ENTITY_ID and eid == WORKDAY_ENTITY_ID:
             workday_item = item
-        if eid.startswith("person."):
+        if is_target_eid(eid):
             targets.append(item)
             target_ids.add(eid)
-        elif eid.startswith("binary_sensor.") and any(fnmatch.fnmatch(eid, pat) for pat in BINARY_SENSOR_PATTERNS):
-            targets.append(item)
-            target_ids.add(eid)
+        elif is_excluded(eid) and (eid.startswith("person.") or (
+                eid.startswith("binary_sensor.") and any(fnmatch.fnmatch(eid, pat) for pat in BINARY_SENSOR_PATTERNS))):
+            dropped.append(eid)
+
+    if dropped and not getattr(get_entities, "_logged", False):
+        log.info(f"Excluded by EXCLUDE_PATTERNS (blacklist wins over whitelist): {sorted(dropped)}")
+        get_entities._logged = True
 
     for item in all_states:
         eid = item["entity_id"]
-        if eid in target_ids or eid == WORKDAY_ENTITY_ID or eid.startswith("calendar."):
+        if eid in target_ids or eid == WORKDAY_ENTITY_ID or not is_context_eid(eid):
             continue
-        if eid in EXPLICIT_FEATURE_IDS:  # explicit feature entities bypass exclude/state filters
+        if eid in EXPLICIT_FEATURE_IDS:  # explicit feature entities bypass the state filter
             context_entities.append(item)
             continue
-        if is_excluded(eid):
-            continue
-        if any(fnmatch.fnmatch(eid, pat) for pat in CONTEXT_ENTITY_PATTERNS):
-            st = str(item.get("state", "")).lower()
-            if st in ACTIVE_STATES or st in INACTIVE_STATES:
-                context_entities.append(item)
+        st = str(item.get("state", "")).lower()
+        if st in ACTIVE_STATES or st in INACTIVE_STATES:
+            context_entities.append(item)
 
     return targets, context_entities, workday_item
 
@@ -1037,6 +1098,66 @@ def format_connection(driver_name, target_name, r, lag_mins):
     return f"{driver_name} ──▶ {target_name}  {r:+.2f}  {lag_mins}m"
 
 
+_EPOCH = pd.Timestamp("1970-01-01", tz="UTC")
+
+
+def binned_activity(s, end_dt, resample_rule):
+    """
+    0/1 series on the resample grid: 1 if the entity was ON at *any* moment of the bin.
+
+    Plain ffill sampling reads the state only at the bin boundary, so a 20 s door opening or a flickering motion
+    sensor is aliased (or lost entirely). This integrates the exact ON time per bin instead, so brief events register
+    and high-frequency sensors need no static 'too noisy' cut-off.
+    s: 0/1 Series indexed by UTC event timestamps (the state persists until the next event).
+    """
+    s = s[~s.index.duplicated(keep="last")].sort_index()
+    step = pd.Timedelta(resample_rule)
+    end = pd.Timestamp(end_dt)
+    if s.empty:
+        return pd.Series(dtype=float)
+    start_bin, end_bin = s.index[0].ceil(resample_rule), end.floor(resample_rule)
+    n = int((end_bin - start_bin) / step)
+    if n < 1:
+        return pd.Series(dtype=float)
+    secs = (s.index - _EPOCH).total_seconds().to_numpy()
+    secs_ext = np.append(secs, (end - _EPOCH).total_seconds())
+    vals = s.to_numpy(dtype=float)
+    on_time = vals * np.diff(secs_ext)
+    cum = np.concatenate([[0.0], np.cumsum(on_time)])  # cumulative ON seconds at each event (+ the end)
+    grid = pd.date_range(start_bin, periods=n + 1, freq=resample_rule)
+    edges = (grid - _EPOCH).total_seconds().to_numpy()
+    c = np.interp(edges, secs_ext, cum)
+    return pd.Series((np.diff(c) > 1e-6).astype(float), index=grid[:-1])
+
+
+def effective_n(x, y):
+    """Effective sample size: persistent binary states are strongly autocorrelated, so 8000 samples != 8000 facts."""
+    def ac1(a):
+        a = a - a.mean()
+        d = float((a * a).sum())
+        return float((a[1:] * a[:-1]).sum() / d) if d > 1e-12 else 0.0
+
+    rho = min(max(ac1(x) * ac1(y), 0.0), 0.999)
+    return max(10.0, len(x) * (1.0 - rho) / (1.0 + rho))
+
+
+def judge_correlation(x, y, r, n_tests):
+    """'ok' | 'not_significant' | 'unstable'. Significance uses the effective sample size + Bonferroni."""
+    z = math.atanh(min(abs(r), 0.999999)) * math.sqrt(max(effective_n(x, y) - 3.0, 1.0))
+    p_adj = min(1.0, math.erfc(z / math.sqrt(2.0)) * n_tests)
+    if p_adj >= CORRELATION_ALPHA:
+        return "not_significant"
+    mid = len(x) // 2
+
+    def rr(a, b):
+        return 0.0 if (a.std() < 1e-9 or b.std() < 1e-9) else float(np.corrcoef(a, b)[0, 1])
+
+    r1, r2 = rr(x[:mid], y[:mid]), rr(x[mid:], y[mid:])
+    if r1 * r > 0 and r2 * r > 0 and min(abs(r1), abs(r2)) >= 0.5 * CORRELATION_MIN_STRENGTH:
+        return "ok"
+    return "unstable"  # the link only exists in one half of the window
+
+
 def run_correlation_analysis(conn, all_entity_map):
     log.info("Running time-deconfounded cross-sensor correlation analysis...")
     CORR_DIAG.clear()
@@ -1052,30 +1173,40 @@ def run_correlation_analysis(conn, all_entity_map):
         conn, params=(cutoff_str,),
     )
     df_all = pd.concat([df_t1, df_t2], ignore_index=True)
-    # Explicit feature entities (SSIDs, numeric sensors, modes) are model features, not correlation drivers.
-    df_all = df_all[~df_all["entity_id"].isin(EXPLICIT_FEATURE_IDS)]
+
+    # Only currently whitelisted entities take part: stale rows of removed/blacklisted entities are ignored,
+    # and so are explicit feature entities (SSIDs, numeric sensors, modes) and CORRELATION_EXCLUDE_PATTERNS.
+    ids = set(df_all["entity_id"].unique())
+    eligible = {e for e in ids if corr_eligible(e)}
+    dropped = sorted(e for e in ids - eligible if e not in EXPLICIT_FEATURE_IDS and e != WORKDAY_ENTITY_ID)
+    if dropped:
+        CORR_DIAG["ignored_not_whitelisted_or_excluded"] = dropped[:30]
+    df_all = df_all[df_all["entity_id"].isin(eligible)]
     if df_all.empty:
-        CORR_DIAG.update(reason="no history rows in the correlation window")
+        CORR_DIAG.update(reason="no eligible history rows in the correlation window")
         return {}, []
 
     df_all["timestamp"] = pd.to_datetime(df_all["timestamp"], format="ISO8601", utc=True)
     resample_rule = f"{RESAMPLE_MINS}min"
 
-    series_dict, excluded = {}, {}
+    series_dict, excluded, changes_per_day = {}, {}, {}
     for eid, grp in df_all.groupby("entity_id"):
         grp = grp.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last")
         is_p = is_presence(eid)
         s = grp.set_index("timestamp")["state"].apply(lambda x: state_to_binary(x, is_person=is_p))
-        s.loc[now_dt] = s.iloc[-1]
-        s_res = s.resample(resample_rule).ffill().dropna()
-        if s_res.nunique() >= 2 and len(s_res) >= 48:
-            series_dict[eid] = s_res
-        elif s_res.nunique() < 2:
+        s_res = binned_activity(s, now_dt, resample_rule)
+        span_days = max((now_dt - grp["timestamp"].min()).total_seconds() / 86400.0, 1e-9)
+        changes_per_day[eid] = round(float((s.diff().abs() > 0).sum()) / span_days, 1)
+        if s_res.nunique() < 2:
             excluded[eid] = "state never changes in the window"
-        else:
+        elif len(s_res) < 48:
             excluded[eid] = f"only {len(s_res) * RESAMPLE_MINS / 60:.1f}h of history (need {48 * RESAMPLE_MINS / 60:.0f}h)"
+        else:
+            series_dict[eid] = s_res
 
     CORR_DIAG.update(usable_series=len(series_dict), excluded=excluded)
+    CORR_DIAG["busiest_entities_changes_per_day"] = dict(
+        sorted(changes_per_day.items(), key=lambda kv: -kv[1])[:5])  # info only: no cut-off is applied
     if len(series_dict) < 2:
         CORR_DIAG["reason"] = "fewer than 2 usable series"
         return {}, []
@@ -1088,40 +1219,60 @@ def run_correlation_analysis(conn, all_entity_map):
     local_hours = grid.index.tz_convert(LOCAL_TZ).hour
     residuals = grid - grid.groupby(local_hours).transform("mean")
 
-    target_eids = [
-        eid for eid in grid.columns
-        if is_presence(eid) or any(fnmatch.fnmatch(eid, pat) for pat in BINARY_SENSOR_PATTERNS)
-    ]
+    # Shared-cause control: most non-person sensors are active only when someone is home, which links unrelated
+    # sensors. For pairs of two non-person entities, the (hour-deconfounded) occupancy is regressed out first.
+    ctrl = None
+    person_cols = [c for c in grid.columns if is_presence(c)]
+    if CORRELATION_CONTROL_OCCUPANCY and person_cols:
+        occ = residuals[person_cols].mean(axis=1)
+        var = float((occ ** 2).mean())
+        if var > 1e-6:
+            ctrl = residuals.copy()
+            for c in grid.columns:
+                if not is_presence(c):
+                    ctrl[c] = residuals[c] - float((residuals[c] * occ).mean() / var) * occ
 
+    target_eids = [eid for eid in grid.columns if is_target_eid(eid)]
     lags_mins = [0, 5, 10, 15]
+    n_tests = max(1, len(target_eids) * max(1, len(grid.columns) - 1) * len(lags_mins))
     driver_map, all_findings, strongest = {}, [], {}
+    rejected = {"ignored_pair": 0, "not_significant": 0, "unstable": 0}
 
     def friendly(eid):
         return all_entity_map.get(eid, {}).get("attributes", {}).get("friendly_name", eid)
 
     for target in target_eids:
-        target_res = residuals[target]
         candidates = []
 
         for driver in residuals.columns:
             if driver == target:
                 continue
+            if pair_ignored(driver, target):
+                rejected["ignored_pair"] += 1
+                continue
 
-            best_lag, best_corr = 0, 0.0
+            src = ctrl if (ctrl is not None and not is_presence(target) and not is_presence(driver)) else residuals
+            target_res = src[target]
+            best_lag, best_corr, best_xy = 0, 0.0, None
             for lag_m in lags_mins:
                 shift_steps = lag_m // RESAMPLE_MINS
-                shifted = residuals[driver].shift(shift_steps) if shift_steps > 0 else residuals[driver]
+                shifted = src[driver].shift(shift_steps) if shift_steps > 0 else src[driver]
                 valid = pd.concat([target_res, shifted], axis=1).dropna()
                 if len(valid) < 48 or valid.iloc[:, 1].std() < 1e-6 or valid.iloc[:, 0].std() < 1e-6:
                     continue
                 r = float(valid.iloc[:, 0].corr(valid.iloc[:, 1]))
                 if not math.isnan(r) and abs(r) > abs(best_corr):
                     best_corr, best_lag = r, lag_m
+                    best_xy = (valid.iloc[:, 0].to_numpy(), valid.iloc[:, 1].to_numpy())
 
             if abs(best_corr) > abs(strongest.get(target, (None, 0.0))[1]):
                 strongest[target] = (driver, round(best_corr, 3))
 
             if abs(best_corr) >= CORRELATION_MIN_STRENGTH:
+                verdict = judge_correlation(best_xy[0], best_xy[1], best_corr, n_tests)
+                if verdict != "ok":
+                    rejected[verdict] += 1
+                    continue
                 line = format_connection(friendly(driver), friendly(target), best_corr, best_lag)
                 candidates.append({
                     "driver_eid": driver,
@@ -1131,14 +1282,18 @@ def run_correlation_analysis(conn, all_entity_map):
                 })
                 # same-time links are symmetric: list A <-> B only once
                 key = frozenset((driver, target)) if best_lag == 0 else (driver, target)
-                all_findings.append((abs(best_corr), line, key))
+                all_findings.append((abs(best_corr), line, key, best_lag))
 
         candidates.sort(key=lambda x: abs(x["corr"]), reverse=True)
         driver_map[target] = candidates[:MAX_DRIVER_CANDIDATES]
 
     all_findings.sort(key=lambda x: x[0], reverse=True)
+    # a "A ──▶ B" lead link already says everything the same-time line "B ◀──▶ A" would
+    led_pairs = {frozenset(key) for _, _, key, lag in all_findings if lag > 0}
     seen, top_insights = set(), []
-    for _, text, key in all_findings:
+    for _, text, key, lag in all_findings:
+        if lag == 0 and key in led_pairs:
+            continue
         if key not in seen:
             seen.add(key)
             top_insights.append(text)
@@ -1146,12 +1301,14 @@ def run_correlation_analysis(conn, all_entity_map):
             break
 
     CORR_DIAG["targets"] = {t: len(c) for t, c in driver_map.items()}
+    CORR_DIAG["rejected_candidates"] = rejected
+    CORR_DIAG["occupancy_controlled"] = ctrl is not None
     CORR_DIAG["strongest_pair_per_target"] = {t: {"driver": d, "r": r} for t, (d, r) in strongest.items()}
     CORR_DIAG["ran_at"] = datetime.now(timezone.utc).isoformat()
     log.info(
-        f"Correlation analysis complete: {len(top_insights)} strong rules across {len(grid.columns)} entities "
-        f"(threshold |r|>={CORRELATION_MIN_STRENGTH}); drivers per target: {CORR_DIAG['targets']}"
-        + (f"; excluded: {excluded}" if excluded else "")
+        f"Correlation analysis complete: {len(top_insights)} connections across {len(grid.columns)} entities "
+        f"(|r|>={CORRELATION_MIN_STRENGTH}, alpha={CORRELATION_ALPHA}); drivers per target: {CORR_DIAG['targets']}; "
+        f"rejected: {rejected}" + (f"; excluded: {excluded}" if excluded else "")
     )
     return driver_map, top_insights
 
@@ -1173,8 +1330,9 @@ def get_driver_history_series(conn, driver_eid, lag_mins, resample_rule, index_l
     df_d = df_d.drop_duplicates(subset=["timestamp"], keep="last")
     is_p = is_presence(driver_eid)
     s = df_d.set_index("timestamp")["state"].apply(lambda x: state_to_binary(x, is_person=is_p))
-    s.loc[index_like.max()] = s.iloc[-1]
-    s_res = s.resample(resample_rule).ffill()
+    s_res = binned_activity(s, max(index_like.max(), s.index.max()), resample_rule)
+    if s_res.empty:
+        return pd.Series(0, index=index_like)
     shift_steps = lag_mins // RESAMPLE_MINS
     if shift_steps > 0:
         s_res = s_res.shift(shift_steps)
@@ -1629,7 +1787,9 @@ def prepare_entity_frame(conn, eid, state_now, attrs_now, now_dt, drivers, all_e
         df_indexed[col] = s_drv.values
         driver_cols.append(col)
         if d_lag == 0 and d_eid in all_entity_map:
-            live_driver_vals[col] = state_to_binary(all_entity_map[d_eid].get("state"), is_person=is_presence(d_eid))
+            # same "ON at any moment of the recent bin" semantics as the training series
+            live = state_to_binary(all_entity_map[d_eid].get("state"), is_person=is_presence(d_eid))
+            live_driver_vals[col] = max(live, int(s_drv.iloc[-1])) if len(s_drv) > 0 else live
         else:
             live_driver_vals[col] = int(s_drv.iloc[-1]) if len(s_drv) > 0 else 0
 
@@ -1932,7 +2092,10 @@ def remove_legacy_entities(client, items):
     Clearing their retained MQTT discovery/state topics makes Home Assistant drop them.
     """
     horizons = sorted(set([PREDICT_HORIZON_MINS, 15, 30, 60, 180] + EXTRA_HORIZONS_MINS))
-    legacy = [("sensor", "everyone_home_predicted"), ("sensor", "household_people_home_predicted")]
+    legacy = [("sensor", "everyone_home_predicted"), ("sensor", "household_people_home_predicted"),
+              ("binary_sensor", "everyone_home_ml_anomaly")]
+    legacy += [("binary_sensor", f"everyone_home_{key}_{h}m")
+               for key in ("likely_all_home", "likely_home", "likely_active") for h in horizons]
     for it in items:
         slug = it["entity_id"].split(".", 1)[1]
         legacy.append(("binary_sensor", f"{slug}_ml_anomaly"))
