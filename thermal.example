@@ -1,0 +1,30 @@
+# Place this file at /data/thermal.yaml (the same volume as history.db). The thermal service starts automatically
+# when the file exists; delete it (and restart) to disable. Everything under "settings" is optional.
+
+settings:
+  horizons_mins: [30, 60, 120, 240]   # forecast horizons
+  main_horizon_mins: 60               # the horizon shown as each sensor's state
+  history_days: 14                    # how far back to read room/outdoor history (HA returns what it still has)
+  retrain_minutes: 60
+  units: celsius                      # or fahrenheit, if your temperature entities report °F
+
+outdoor:
+  temperature: sensor.outdoor_temperature   # a temperature sensor, or a weather.* entity (its temperature attribute)
+  cloud_coverage: weather.home              # optional: a weather.* entity (cloud_coverage attribute) for sun gain
+
+rooms:
+  living_room:
+    name: Living Room                       # optional
+    temperature: sensor.living_room_temperature   # or climate.* (uses its current_temperature attribute)
+    heating:                                # devices that heat this room. A boiler affecting several rooms is
+      - climate.boiler                      # simply listed in every room it affects.
+    heating_logic: any                      # any: heating if any device heats | all: only if all devices heat
+                                            # (use "all" if you list a boiler AND the room's own TRV)
+    windows: [binary_sensor.living_room_window]   # optional
+    doors: [binary_sensor.living_room_door]       # optional
+    presence: binary_sensor.living_room_presence  # optional (people add a little heat)
+
+  bedroom:
+    temperature: sensor.bedroom_temperature
+    heating: [climate.boiler]
+    windows: [binary_sensor.bedroom_window]
