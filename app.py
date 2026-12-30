@@ -21,6 +21,8 @@ import time
 import json
 import signal
 import sqlite3
+import subprocess
+import sys
 import fnmatch
 import logging
 from collections import deque
@@ -165,6 +167,9 @@ SCHEDULE_COLS = [
     "dow_sin", "dow_cos", "is_weekend", "is_workday", "is_tomorrow_workday",
     "sun_elev", "sun_rising", "hour_frac",
 ]
+
+THERMAL_ENABLED = _env_bool("THERMAL_ENABLED", "1")
+THERMAL_CONFIG = os.getenv("THERMAL_CONFIG", "/data/thermal.yaml")
 
 MODEL_CACHE = {}
 CORR_DIAG = {}
@@ -2192,6 +2197,60 @@ def publish_diagnostics(client, conn, info):
         pass
 
 
+# --- Thermal service (separate process, same container) ---
+def locate_thermal_script():
+    """ha_thermal.py next to this file, or in the data volume (so it can be dropped in without rebuilding)."""
+    for d in (os.path.dirname(os.path.abspath(__file__)), os.path.dirname(DB_PATH) or "."):
+        cand = os.path.join(d, "ha_thermal.py")
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+class ThermalSupervisor:
+    """Starts ha_thermal.py as a child process when the YAML config exists, restarts it if it dies."""
+
+    def __init__(self):
+        self.proc = None
+        self.last_start = 0.0
+        self._warned = set()
+
+    def _warn_once(self, key, msg):
+        if key not in self._warned:
+            self._warned.add(key)
+            log.warning(msg)
+
+    def tick(self):
+        if not THERMAL_ENABLED:
+            return
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                return
+            log.warning(f"Thermal service exited with code {self.proc.returncode}; restarting in <= 60 s")
+            self.proc = None
+        if time.time() - self.last_start < 60:
+            return
+        if not os.path.exists(THERMAL_CONFIG):
+            self._warn_once("cfg", f"Thermal service disabled: no config at {THERMAL_CONFIG}")
+            return
+        script = locate_thermal_script()
+        if script is None:
+            self._warn_once("script", "Thermal config found but ha_thermal.py is missing (put it next to app.py "
+                                      f"or in {os.path.dirname(DB_PATH) or '.'})")
+            return
+        self.last_start = time.time()
+        self.proc = subprocess.Popen([sys.executable, script], env=os.environ.copy())
+        log.info(f"Started thermal service (pid {self.proc.pid}) with {THERMAL_CONFIG}")
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()  # the service publishes 'offline' and exits on SIGTERM
+            try:
+                self.proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
 # --- Main Loop ---
 def main():
     if not HA_TOKEN:
@@ -2210,11 +2269,13 @@ def main():
 
     last_corr_run = last_holiday_fetch = last_corr_sig = extra_corr_at = None
     legacy_cleared = False
+    thermal = ThermalSupervisor()
     driver_map, top_insights, holiday_dates = {}, [], {}
 
     try:
         while True:
             loop_started = time.time()
+            thermal.tick()
             try:
                 if HOME_COORDS[0] is None:
                     fetch_home_coords()
@@ -2305,6 +2366,7 @@ def main():
 
             time.sleep(max(5.0, LOOP_SECS - (time.time() - loop_started)))
     finally:
+        thermal.stop()
         try:
             mqtt_client.publish(STATUS_TOPIC, "offline", retain=True).wait_for_publish(timeout=3)
             mqtt_client.loop_stop()
